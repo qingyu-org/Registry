@@ -191,7 +191,7 @@ onMounted(async () => {
     <Card v-if="settings">
       <CardHeader>
         <CardTitle>站点信息</CardTitle>
-        <p class="text-sm text-muted-foreground">名称、公告与备案号；页脚项目链接固定为 HubProxy</p>
+        <p class="text-sm text-muted-foreground">名称、公告与备案号；页脚项目链接固定为清羽镜像</p>
       </CardHeader>
       <CardContent class="grid gap-3 sm:grid-cols-2">
         <div class="space-y-2">

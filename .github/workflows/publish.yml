@@ -257,7 +257,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.version }}
-          name: "HubProxy ${{ github.event.inputs.version }}"
+          name: "清羽镜像 ${{ github.event.inputs.version }}"
           body: |
             ${{ needs.build.outputs.changelog }}
 

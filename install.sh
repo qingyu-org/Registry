@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${REPO:-sky22333/hubproxy}"
+REPO="${REPO:-qingyu-org/Registry}"
 VERSION="${VERSION:-latest}"
 TMP_DIR="${TMP_DIR:-/tmp/hubproxy-install}"
 
@@ -10,7 +10,7 @@ log() {
 }
 
 fail() {
-    printf 'HubProxy 安装失败：%s\n' "$*" >&2
+    printf '清羽镜像 安装失败：%s\n' "$*" >&2
     exit 1
 }
 
@@ -104,7 +104,7 @@ rm -rf "$TMP_DIR"
 mkdir -p "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-log "安装 HubProxy：linux/${ARCH}（${PACKAGER}）"
+log "安装清羽镜像：linux/${ARCH}（${PACKAGER}）"
 
 ASSET="$(asset_name "$PACKAGER" "$ARCH")"
 ASSET_URL="$(asset_url "$ASSET")"

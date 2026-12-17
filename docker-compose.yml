@@ -1,6 +1,6 @@
 services:
   hubproxy:
-    image: ghcr.io/sky22333/hubproxy
+    image: ghcr.io/qingyu-org/registry:latest
     container_name: hubproxy
     restart: always
     ports:

@@ -23,8 +23,8 @@ const (
 const (
 	FixedICPURL    = "https://beian.miit.gov.cn/"
 	FixedPoliceURL = "https://beian.mps.gov.cn/#/query/webSearch?code="
-	ProjectGitHub  = "https://github.com/LiuShen-Fork/hubproxy"
-	ProjectName    = "HubProxy"
+	ProjectGitHub  = "https://github.com/qingyu-org/Registry"
+	ProjectName    = "清羽镜像"
 	// AuthorHomeURL is fixed project/author attribution (not admin-configurable).
 	AuthorHomeURL = "https://www.liushen.fun/"
 
@@ -122,8 +122,8 @@ func DefaultSiteSettings() SiteSettings {
 
 func DefaultOAuthSettings() OAuthSettings {
 	return OAuthSettings{
-		Enabled:     false,
-		Scopes:      "openid profile email",
+		Enabled: false,
+		Scopes:  "openid profile email",
 		// 存的是「服务商名」，前端按「使用 {display_name} 登录 / 注册」拼接，
 		// 所以这里不能是「OAuth2 登录」那样的完整短语。
 		DisplayName: "第三方账号",
@@ -184,6 +184,8 @@ type FeatureToggles struct {
 	OfflineImage bool `json:"offline_image"`
 	// PublicMirror: when true, allow docker pull without user token path
 	PublicMirror bool `json:"public_mirror"`
+	// PublicOffline: when true, allow offline image downloads without signing in.
+	PublicOffline bool `json:"public_offline"`
 	// RequireUserToken kept for backward-compatible JSON; ignored if PublicMirror is set in new clients
 	RequireUserToken bool `json:"require_user_token,omitempty"`
 }
@@ -225,10 +227,11 @@ func SetSetting(key string, value any) error {
 
 func DefaultFeatureToggles() FeatureToggles {
 	return FeatureToggles{
-		DockerHub:    true,
-		ImageSearch:  true,
-		OfflineImage: true,
-		PublicMirror: false, // 默认关闭公共镜像，需令牌
+		DockerHub:     true,
+		ImageSearch:   true,
+		OfflineImage:  true,
+		PublicMirror:  false, // 默认关闭公共镜像，需令牌
+		PublicOffline: true,  // 默认允许未登录用户下载离线镜像（与旧版行为一致）
 	}
 }
 
@@ -533,6 +536,11 @@ func LoadFeatures() FeatureToggles {
 			if v, ok := raw["require_user_token"].(bool); ok {
 				s.PublicMirror = !v
 			}
+		}
+		// public_offline did not exist before; keep anonymous offline downloads
+		// allowed for installs upgrading from an older release.
+		if _, has := raw["public_offline"]; !has {
+			s.PublicOffline = true
 		}
 	}
 	return s
