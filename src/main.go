@@ -6,6 +6,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -94,9 +95,90 @@ func registerFrontendRoutes(router *gin.Engine, enabled bool) {
 	})
 }
 
+// isTokenSegment reports whether a path segment is (or percent-encodes) a
+// personal access token. Encoding must be decoded first: a request for
+// /v2/%41b12Cd34/ is routed as the same token and would otherwise leak a
+// recoverable credential into the log.
+func isTokenSegment(seg string) bool {
+	if isAlnumToken(seg) {
+		return true
+	}
+	if dec, err := url.PathUnescape(seg); err == nil && isAlnumToken(dec) {
+		return true
+	}
+	return false
+}
+
+// redactRequestPath masks credentials that appear in request URLs before they
+// reach the access log: personal access tokens embedded in Docker paths
+// (/v2/TOKEN/... and /TOKEN/v2/...) and download tickets in query strings.
+func redactRequestPath(rawPath, rawQuery string) string {
+	path := rawPath
+	trim := strings.TrimPrefix(path, "/")
+	parts := strings.SplitN(trim, "/", 3)
+	switch {
+	case len(parts) >= 1 && isTokenSegment(parts[0]):
+		rest := ""
+		if len(parts) > 1 {
+			rest = "/" + strings.Join(parts[1:], "/")
+		}
+		path = "/{token}" + rest
+	case len(parts) >= 2 && parts[0] == "v2" && isTokenSegment(parts[1]):
+		rest := ""
+		if len(parts) > 2 {
+			rest = "/" + parts[2]
+		}
+		path = "/v2/{token}" + rest
+	}
+	if rawQuery == "" {
+		return path
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return path
+	}
+	changed := false
+	for _, k := range []string{"token", "oauth_token"} {
+		// Presence of the key matters, not its first value: ?token=&token=x
+		// still carries a usable ticket in the second value.
+		if _, ok := q[k]; ok {
+			q[k] = []string{"redacted"}
+			changed = true
+		}
+	}
+	if !changed {
+		return path + "?" + rawQuery
+	}
+	return path + "?" + q.Encode()
+}
+
+func redactingLogger() gin.HandlerFunc {
+	return gin.LoggerWithFormatter(func(p gin.LogFormatterParams) string {
+		// Path may already include the query string; take the path and query
+		// from the request so the query is redacted exactly once.
+		rawPath := p.Path
+		rawQuery := ""
+		if i := strings.Index(rawPath, "?"); i >= 0 {
+			rawQuery = rawPath[i+1:]
+			rawPath = rawPath[:i]
+		}
+		if p.Request != nil && p.Request.URL != nil {
+			rawPath = p.Request.URL.EscapedPath()
+			rawQuery = p.Request.URL.RawQuery
+		}
+		// Shadow the request so the original query string is not appended again.
+		p.Request = nil
+		return fmt.Sprintf("[GIN] %v | %3d | %13v | %15s | %-7s %s\n",
+			p.TimeStamp.Format("2006/01/02 - 15:04:05"),
+			p.StatusCode, p.Latency, p.ClientIP, p.Method,
+			redactRequestPath(rawPath, rawQuery))
+	})
+}
+
 func buildRouter(cfg *config.AppConfig) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
-	router := gin.Default()
+	router := gin.New()
+	router.Use(redactingLogger())
 	utils.ConfigureTrustedProxies(router)
 
 	router.Use(gin.CustomRecovery(func(c *gin.Context, recovered interface{}) {

@@ -70,9 +70,65 @@ export interface User {
   role: 'admin' | 'user'
   must_change_password: boolean
   daily_pull_limit: number
+  status?: 'enabled' | 'disabled'
+  disabled_reason?: string
+  expires_at?: string
+  monthly_pull_limit?: number
+  daily_egress_bytes?: number
+  monthly_egress_bytes?: number
+  max_concurrent_transfers?: number
+  request_rate_per_second?: number
+  request_burst?: number
+  egress_bytes_per_second?: number
+  registry_mode?: 'all_enabled' | 'allowlist' | 'deny_all'
+  image_mode?: 'any' | 'rules' | 'deny_all'
+  admin_ip_mode?: 'any' | 'allowlist' | 'deny_all'
+  quota_exempt?: boolean
+  policy_revision?: number
   created_at: string
   updated_at: string
   last_login_at?: string
+}
+
+export interface ImageRule {
+  effect: 'allow' | 'deny'
+  registry: string
+  pattern: string
+}
+
+export interface UserPolicy {
+  user_id: number
+  revision: number
+  registry_mode: 'all_enabled' | 'allowlist' | 'deny_all'
+  registry_grants: string[]
+  image_mode: 'any' | 'rules' | 'deny_all'
+  image_rules: ImageRule[]
+  admin_ip_mode: 'any' | 'allowlist' | 'deny_all'
+  admin_ip_rules: string[]
+  quota_exempt: boolean
+  personal_ip_rules: string[]
+}
+
+export interface QuotaWindow {
+  limit: number
+  used: number
+  reserved: number
+  remaining: number | null
+  resets_at: string
+  resets_at_human: string
+}
+
+export interface QuotaSnapshot {
+  schema_version: number
+  timezone: string
+  server_time: string
+  account: { status: string; expires_at?: string }
+  pulls: { day: QuotaWindow; month: QuotaWindow }
+  egress_bytes: { day: QuotaWindow; month: QuotaWindow }
+  concurrency: { active: number; limit: number }
+  bandwidth: { normal_bps: number; effective_bps: number; throttled: boolean }
+  policy_revision: number
+  quota_exempt: boolean
 }
 
 export interface UserQuota {
@@ -81,6 +137,15 @@ export interface UserQuota {
   remaining: number
   resets_at: string
   resets_at_human: string
+  schema_version?: number
+  timezone?: string
+  account?: { status: string; expires_at?: string }
+  pulls?: { day: QuotaWindow; month: QuotaWindow }
+  egress_bytes?: { day: QuotaWindow; month: QuotaWindow }
+  concurrency?: { active: number; limit: number }
+  bandwidth?: { normal_bps: number; effective_bps: number; throttled: boolean }
+  policy_revision?: number
+  quota_exempt?: boolean
 }
 
 export interface PullSession {
@@ -290,9 +355,24 @@ export const adminApi = {
   users: () => request<{ items: User[] }>('/users'),
   createUser: (body: { username: string; password: string; role?: string }) =>
     request<{ user: User }>('/users', { method: 'POST', body: JSON.stringify(body) }),
-  updateUser: (id: number, body: { username?: string; role?: string; password?: string; daily_pull_limit?: number }) =>
+  updateUser: (id: number, body: Record<string, unknown>) =>
     request<{ user: User }>(`/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteUser: (id: number) => request<{ ok: boolean }>(`/users/${id}`, { method: 'DELETE' }),
+  userPolicy: (id: number) =>
+    request<{ user: User; policy: UserPolicy }>(`/users/${id}/policy`),
+  putUserPolicy: (id: number, body: Record<string, unknown>) =>
+    request<{ user: User; policy: UserPolicy }>(`/users/${id}/policy`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  userUsage: (id: number) => request<QuotaSnapshot>(`/users/${id}/usage`),
+  policyEvaluation: (body: { user_id: number; ip?: string; image?: string; registry?: string }) =>
+    request<{ allowed: boolean; reason?: string; detail?: string; registry: string; repository: string; ip: string }>(
+      '/policy-evaluations',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  auditEvents: (q: Record<string, QueryValue> = {}) =>
+    request<{ items: any[]; total: number }>(`/audit-events?${buildQuery(q)}`),
   settings: () => request<SettingsBundle>('/settings'),
   putRateLimit: (body: SettingsBundle['rate_limit']) =>
     request('/settings/rate-limit', { method: 'PUT', body: JSON.stringify(body) }),
@@ -344,8 +424,30 @@ export const adminApi = {
 
   // user console
   userDashboard: (days = 14) =>
-    request<{ stats: DashboardStats; quota: UserQuota }>(`/user/dashboard?days=${days}`),
+    request<{ stats: DashboardStats; quota: UserQuota; snapshot?: QuotaSnapshot }>(`/user/dashboard?days=${days}`),
   userQuota: () => request<UserQuota>('/user/quota'),
+  userPermissions: () =>
+    request<{
+      policy: UserPolicy
+      current_ip: string
+      account: { status: string; expires_at?: string }
+      token_expires_at?: string
+    }>('/user/permissions'),
+  userAccessCheck: (body: { registry?: string; image?: string }) =>
+    request<{ allowed: boolean; reason?: string; detail?: string; registry: string; repository: string; ip: string }>(
+      '/user/access-check',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  prepareImageDownload: (body: { image: string; platform?: string; compressed?: boolean }) =>
+    request<{ download_url: string }>('/user/image-downloads', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  prepareImageBatch: (body: { images: string[]; platform?: string; useCompressedLayers?: boolean }) =>
+    request<{ download_url: string }>('/user/image-batches', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   userPulls: (q: Record<string, string | number | undefined>) => {
     const sp = new URLSearchParams()
     Object.entries(q).forEach(([k, v]) => {

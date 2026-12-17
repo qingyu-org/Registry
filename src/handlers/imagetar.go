@@ -143,12 +143,16 @@ type BatchDownloadRequest struct {
 	Images              []string
 	Platform            string
 	UseCompressedLayers bool
+	// UserID binds the ticket to the signed-in user that prepared it. 0 means
+	// an anonymous download, which is only allowed when public_offline is on.
+	UserID int64
 }
 
 type SingleDownloadRequest struct {
 	Image               string
 	Platform            string
 	UseCompressedLayers bool
+	UserID              int64
 }
 
 type tokenEntry[T any] struct {
@@ -758,10 +762,17 @@ func handleDirectImageDownload(c *gin.Context) {
 	}
 
 	if c.Query("mode") == "prepare" {
-		userID := getUserID(c)
+		userID, ok := resolveOfflinePrincipal(c)
+		if !ok {
+			return
+		}
+		if !enforceOfflineAccess(c, userID, []string{imageRef}) {
+			return
+		}
+		debounceID := getUserID(c)
 		contentKey := generateContentFingerprint([]string{imageRef}, platform)
 
-		if !singleImageDebouncer.ShouldAllow(userID, contentKey) {
+		if !singleImageDebouncer.ShouldAllow(debounceID, contentKey) {
 			c.JSON(http.StatusTooManyRequests, gin.H{
 				"error":       "请求过于频繁，请稍后再试",
 				"retry_after": 5,
@@ -774,6 +785,7 @@ func handleDirectImageDownload(c *gin.Context) {
 			Image:               imageRef,
 			Platform:            platform,
 			UseCompressedLayers: useCompressed,
+			UserID:              userID,
 		}, ip, userAgent)
 		if err != nil {
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
@@ -807,6 +819,24 @@ func handleDirectImageDownload(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": reason})
 		return
 	}
+	if !enforceOfflineAccess(c, req.UserID, []string{req.Image}) {
+		return
+	}
+	adm, ok := reserveOfflinePulls(c, req.UserID, 1)
+	if !ok {
+		return
+	}
+	releaseSlot, ok := acquireOfflineTransfer(c, req.UserID)
+	if !ok {
+		if rerr := adm.Release(); rerr != nil {
+			settlePullAdmission(adm, false)
+		}
+		return
+	}
+	defer releaseSlot()
+	// Meter the tar stream against the user's egress quota.
+	releaseMeter := beginEgressMetering(c, req.UserID)
+	defer releaseMeter()
 
 	options := &StreamOptions{
 		Platform:            req.Platform,
@@ -818,8 +848,15 @@ func handleDirectImageDownload(c *gin.Context) {
 	log.Printf("下载镜像: %s (平台: %s)", req.Image, formatPlatformText(req.Platform))
 
 	if err := globalImageStreamer.StreamImageToGin(ctx, req.Image, c, options); err != nil {
+		if rerr := adm.Release(); rerr != nil {
+			settlePullAdmission(adm, false)
+		}
 		writeDownloadError(c, err, "镜像下载失败")
 		return
+	}
+	if err := adm.Commit(); err != nil {
+		log.Printf("配额结算失败（离线单张）：%v", err)
+		settlePullAdmission(adm, true)
 	}
 }
 
@@ -843,6 +880,23 @@ func handleSimpleBatchDownload(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "镜像列表不能为空"})
 			return
 		}
+		if !enforceOfflineAccess(c, req.UserID, req.Images) {
+			return
+		}
+		adm, ok := reserveOfflinePulls(c, req.UserID, len(req.Images))
+		if !ok {
+			return
+		}
+		releaseSlot, ok := acquireOfflineTransfer(c, req.UserID)
+		if !ok {
+			if rerr := adm.Release(); rerr != nil {
+				settlePullAdmission(adm, false)
+			}
+			return
+		}
+		defer releaseSlot()
+		releaseMeter := beginEgressMetering(c, req.UserID)
+		defer releaseMeter()
 
 		options := &StreamOptions{
 			Platform:            req.Platform,
@@ -857,8 +911,15 @@ func handleSimpleBatchDownload(c *gin.Context) {
 		setDownloadHeaders(c, filename, options.Compression)
 
 		if err := globalImageStreamer.StreamMultipleImages(ctx, req.Images, c.Writer, options); err != nil {
+			if rerr := adm.Release(); rerr != nil {
+				settlePullAdmission(adm, false)
+			}
 			writeDownloadError(c, err, "批量镜像下载失败")
 			return
+		}
+		if err := adm.Commit(); err != nil {
+			log.Printf("配额结算失败（离线批量）：%v", err)
+			settlePullAdmission(adm, true)
 		}
 		return
 	}
@@ -910,10 +971,17 @@ func handleSimpleBatchDownload(c *gin.Context) {
 		return
 	}
 
-	userID := getUserID(c)
+	userID, ok := resolveOfflinePrincipal(c)
+	if !ok {
+		return
+	}
+	if !enforceOfflineAccess(c, userID, req.Images) {
+		return
+	}
+	debounceID := getUserID(c)
 	contentKey := generateContentFingerprint(req.Images, req.Platform)
 
-	if !batchImageDebouncer.ShouldAllow(userID, contentKey) {
+	if !batchImageDebouncer.ShouldAllow(debounceID, contentKey) {
 		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error":       "批量下载请求过于频繁，请稍后再试",
 			"retry_after": 60,
@@ -930,6 +998,7 @@ func handleSimpleBatchDownload(c *gin.Context) {
 		Images:              req.Images,
 		Platform:            req.Platform,
 		UseCompressedLayers: useCompressed,
+		UserID:              userID,
 	}
 
 	ip, userAgent := getClientIdentity(c)
@@ -962,6 +1031,13 @@ func handleImageInfo(c *gin.Context) {
 	}
 	if allowed, reason := utils.GlobalAccessController.CheckDockerAccess(imageRef); !allowed {
 		c.JSON(http.StatusForbidden, gin.H{"error": reason})
+		return
+	}
+	userID, ok := resolveOfflinePrincipal(c)
+	if !ok {
+		return
+	}
+	if !enforceOfflineAccess(c, userID, []string{imageRef}) {
 		return
 	}
 

@@ -1,16 +1,20 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"hubproxy/db"
 )
 
 const (
-	ctxAccessUserID = "access_user_id"
+	ctxAccessUserID       = "access_user_id"
+	ctxAccessDenied       = "access_denied_message"
+	ctxAccessDeniedStatus = "access_denied_status"
 )
 
 // NormalizeMirrorTokenPath converts registry-mirrors path form:
@@ -89,7 +93,9 @@ func stripUserAccessToken(c *gin.Context) (denied string) {
 		parts := strings.SplitN(rest, "/", 2)
 		if len(parts) >= 1 && db.IsAccessTokenFormat(parts[0]) {
 			tok := parts[0]
-			if _, denied := authenticateAccessTokenPath(c, tok); denied != "" {
+			if _, denied, status := authenticateAccessTokenPath(c, tok); denied != "" {
+				c.Set(ctxAccessDenied, denied)
+				c.Set(ctxAccessDeniedStatus, status)
 				return denied
 			}
 			// rewrite path without token segment
@@ -110,20 +116,38 @@ func stripUserAccessToken(c *gin.Context) (denied string) {
 	return ""
 }
 
-func authenticateAccessTokenPath(c *gin.Context, tok string) (userID int64, denied string) {
+func authenticateAccessTokenPath(c *gin.Context, tok string) (userID int64, denied string, status int) {
 	if !db.IsAccessTokenFormat(tok) {
-		return 0, "访问令牌无效或已重置"
+		return 0, "访问令牌无效或已重置", http.StatusUnauthorized
 	}
 	at, err := db.GetActiveToken(tok)
 	if err != nil {
-		return 0, "访问令牌无效或已重置"
+		if errors.Is(err, db.ErrTokenExpired) {
+			return 0, "访问令牌已过期", http.StatusUnauthorized
+		}
+		return 0, "访问令牌无效或已重置", http.StatusUnauthorized
 	}
-	ok, err := db.CheckUserIPAllowed(at.UserID, c.ClientIP())
-	if err != nil || !ok {
-		return 0, "当前 IP 不在该用户白名单内"
+	u, err := db.GetUserByID(at.UserID)
+	if err != nil {
+		return 0, "访问令牌无效或已重置", http.StatusUnauthorized
+	}
+	switch u.AccountState(time.Now()) {
+	case db.StatusDisabled:
+		return 0, "账号已被停用", http.StatusForbidden
+	case "expired":
+		return 0, "账号已过期", http.StatusForbidden
+	}
+	if u.MustChangePassword {
+		return 0, "请先修改默认密码后再使用访问令牌", http.StatusForbidden
+	}
+	if dec := db.EvaluateIPAccess(u, c.ClientIP()); !dec.Allowed {
+		if dec.Reason == db.QuotaBackendDown {
+			return 0, dec.Detail, http.StatusServiceUnavailable
+		}
+		return 0, dec.Detail, http.StatusForbidden
 	}
 	c.Set(ctxAccessUserID, at.UserID)
-	return at.UserID, ""
+	return at.UserID, "", 0
 }
 
 func accessUserFromContext(c *gin.Context) (userID int64) {
@@ -156,6 +180,17 @@ func denyDockerTooMany(c *gin.Context, msg string) {
 	c.Header("Docker-Distribution-API-Version", "registry/2.0")
 	c.Header("Retry-After", "3600")
 	c.String(http.StatusTooManyRequests, msg)
+}
+
+// accessDeniedFromContext returns the status code recorded by the token path
+// authenticator so the caller can answer 401, 403 or 503 correctly.
+func accessDeniedFromContext(c *gin.Context) int {
+	if v, ok := c.Get(ctxAccessDeniedStatus); ok {
+		if code, ok := v.(int); ok && code > 0 {
+			return code
+		}
+	}
+	return http.StatusUnauthorized
 }
 
 // Feature guard helpers

@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -38,6 +40,10 @@ func RegisterAdminRoutes(r *gin.Engine) {
 		auth.POST("/user/ip-whitelist", UserAddIPWhitelist)
 		auth.DELETE("/user/ip-whitelist", UserRemoveIPWhitelist)
 		auth.GET("/user/guide", UserGuide)
+		auth.GET("/user/permissions", UserPermissions)
+		auth.POST("/user/access-check", UserAccessCheck)
+		auth.POST("/user/image-downloads", UserPrepareImageDownload)
+		auth.POST("/user/image-batches", UserPrepareImageBatch)
 		auth.GET("/user/oauth/bindings", OAuthListBindings)
 		auth.DELETE("/user/oauth/bindings", OAuthUnbind)
 		// bind uses same /oauth/start?mode=bind with auth header/cookie
@@ -59,6 +65,11 @@ func RegisterAdminRoutes(r *gin.Engine) {
 		adminOnly.POST("/users", AdminCreateUser)
 		adminOnly.PATCH("/users/:id", AdminUpdateUser)
 		adminOnly.DELETE("/users/:id", AdminDeleteUser)
+		adminOnly.GET("/users/:id/policy", AdminGetUserPolicy)
+		adminOnly.PUT("/users/:id/policy", AdminPutUserPolicy)
+		adminOnly.GET("/users/:id/usage", AdminGetUserUsage)
+		adminOnly.POST("/policy-evaluations", AdminPolicyEvaluation)
+		adminOnly.GET("/audit-events", AdminListAuditEvents)
 
 		adminOnly.GET("/settings", AdminGetSettings)
 		adminOnly.PUT("/settings/rate-limit", AdminPutRateLimit)
@@ -206,6 +217,23 @@ type updateUserRequest struct {
 	Role           *string `json:"role"`
 	Password       *string `json:"password"`
 	DailyPullLimit *int    `json:"daily_pull_limit"`
+
+	// Fine-grained quota and permission fields.
+	Status                 *string `json:"status"`
+	DisabledReason         *string `json:"disabled_reason"`
+	ExpiresAt              *string `json:"expires_at"`
+	MonthlyPullLimit       *int    `json:"monthly_pull_limit"`
+	DailyEgressBytes       *int64  `json:"daily_egress_bytes"`
+	MonthlyEgressBytes     *int64  `json:"monthly_egress_bytes"`
+	MaxConcurrentTransfers *int    `json:"max_concurrent_transfers"`
+	RequestRatePerSecond   *int    `json:"request_rate_per_second"`
+	RequestBurst           *int    `json:"request_burst"`
+	EgressBytesPerSecond   *int64  `json:"egress_bytes_per_second"`
+	RegistryMode           *string `json:"registry_mode"`
+	ImageMode              *string `json:"image_mode"`
+	AdminIPMode            *string `json:"admin_ip_mode"`
+	QuotaExempt            *bool   `json:"quota_exempt"`
+	TokenExpiresAt         *string `json:"token_expires_at"`
 }
 
 func AdminUpdateUser(c *gin.Context) {
@@ -219,40 +247,58 @@ func AdminUpdateUser(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "参数无效", "code": "BAD_REQUEST"})
 		return
 	}
-	if req.Username != nil {
-		if err := db.UpdateUsername(id, *req.Username); err != nil {
-			if err == db.ErrUserExists {
-				c.JSON(http.StatusConflict, gin.H{"error": "用户名已存在", "code": "USER_EXISTS"})
-				return
-			}
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "BAD_REQUEST"})
-			return
-		}
+	target, err := db.GetUserByID(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "用户不存在", "code": "NOT_FOUND"})
+		return
 	}
-	if req.Role != nil {
-		if err := db.UpdateUserRole(id, *req.Role); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "BAD_REQUEST"})
-			return
-		}
+	before, _ := json.Marshal(target)
+	// Everything is validated and applied in one transaction: a rejected field
+	// leaves no partial change behind.
+	upd := db.AccountUpdate{
+		Username:       req.Username,
+		Role:           req.Role,
+		Password:       req.Password,
+		TokenExpiresAt: req.TokenExpiresAt,
+		Policy: db.UserPolicyPatch{
+			Status:                 req.Status,
+			DisabledReason:         req.DisabledReason,
+			ExpiresAt:              req.ExpiresAt,
+			DailyPullLimit:         req.DailyPullLimit,
+			MonthlyPullLimit:       req.MonthlyPullLimit,
+			DailyEgressBytes:       req.DailyEgressBytes,
+			MonthlyEgressBytes:     req.MonthlyEgressBytes,
+			MaxConcurrentTransfers: req.MaxConcurrentTransfers,
+			RequestRatePerSecond:   req.RequestRatePerSecond,
+			RequestBurst:           req.RequestBurst,
+			EgressBytesPerSecond:   req.EgressBytesPerSecond,
+			RegistryMode:           req.RegistryMode,
+			ImageMode:              req.ImageMode,
+			AdminIPMode:            req.AdminIPMode,
+			QuotaExempt:            req.QuotaExempt,
+		},
 	}
-	if req.Password != nil {
-		if err := db.UpdatePassword(id, *req.Password); err != nil {
+	if err := db.UpdateUserAccount(id, upd); err != nil {
+		switch {
+		case errors.Is(err, db.ErrLastAdmin):
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "LAST_ADMIN"})
+		case errors.Is(err, db.ErrUserExists):
+			c.JSON(http.StatusConflict, gin.H{"error": "用户名已存在", "code": "USER_EXISTS"})
+		case errors.Is(err, db.ErrUserNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "用户不存在", "code": "NOT_FOUND"})
+		default:
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "BAD_REQUEST"})
-			return
 		}
-		_ = db.DeleteUserSessions(id)
-	}
-	if req.DailyPullLimit != nil {
-		if err := db.UpdateDailyPullLimit(id, *req.DailyPullLimit); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "BAD_REQUEST"})
-			return
-		}
+		return
 	}
 	user, err := db.GetUserByID(id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "用户不存在", "code": "NOT_FOUND"})
 		return
 	}
+	after, _ := json.Marshal(user)
+	actor := currentUser(c)
+	_ = db.RecordAudit(actor.ID, id, "user.update", "ok", "", string(before), string(after), c.ClientIP())
 	c.JSON(http.StatusOK, gin.H{"user": user})
 }
 
@@ -268,9 +314,15 @@ func AdminDeleteUser(c *gin.Context) {
 		return
 	}
 	if err := db.DeleteUser(id); err != nil {
+		if errors.Is(err, db.ErrLastAdmin) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "LAST_ADMIN"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	actor := me
+	_ = db.RecordAudit(actor.ID, id, "user.delete", "ok", "", "", "", c.ClientIP())
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 

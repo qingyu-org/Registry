@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -177,6 +178,41 @@ func FindOrCreatePullSession(ip, imageName, registry, tag, eventType string, use
 	return FindOrCreatePullSessionWithCategory(ip, imageName, registry, tag, "", eventType, userID)
 }
 
+// pullCycleLocks holds reference-counted per-subject locks. Entries are
+// removed once no goroutine holds or awaits them, so the table stays bounded by
+// the number of in-flight pull-cycle creations rather than growing with history.
+var pullCycleLocks sync.Map // key -> *pullCycleLock
+
+var pullCycleLocksMu sync.Mutex
+
+type pullCycleLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func lockPullCycle(key string) func() {
+	pullCycleLocksMu.Lock()
+	m, _ := pullCycleLocks.LoadOrStore(key, &pullCycleLock{})
+	l := m.(*pullCycleLock)
+	l.refs++
+	pullCycleLocksMu.Unlock()
+
+	l.mu.Lock()
+
+	return func() {
+		l.mu.Unlock()
+		// Decrement and delete under the table lock so a new caller either
+		// joins this lock before removal or creates a fresh one after it;
+		// it can never obtain a lock that is no longer in the table.
+		pullCycleLocksMu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			pullCycleLocks.Delete(key)
+		}
+		pullCycleLocksMu.Unlock()
+	}
+}
+
 func FindOrCreatePullSessionWithCategory(ip, imageName, registry, tag, category, eventType string, userID int64) (*PullSession, bool, error) {
 	if tag == "" {
 		tag = "latest"
@@ -185,6 +221,12 @@ func FindOrCreatePullSessionWithCategory(ip, imageName, registry, tag, category,
 		registry = "docker.io"
 	}
 	category = normalizePullCategory(imageName, category)
+
+	// Serialise the lookup + insert for this subject so concurrent requests of
+	// the same pull cycle share one session. The database itself enforces one
+	// open connection, so a process-local lock is sufficient and cheap.
+	unlock := lockPullCycle(fmt.Sprintf("%s|%s|%s|%d", ip, imageName, registry, userID))
+	defer unlock()
 
 	s, err := FindActivePullSession(ip, imageName, registry, userID)
 	if err != nil {
@@ -290,30 +332,35 @@ type UserQuota struct {
 	ResetsAtHuman string `json:"resets_at_human"`
 }
 
+// GetUserQuota returns the v1 quota summary. Values come from the quota ledger
+// so the numbers match what enforcement actually admits or refuses.
 func GetUserQuota(userID int64) (*UserQuota, error) {
 	u, err := GetUserByID(userID)
 	if err != nil {
 		return nil, err
 	}
-	used, err := CountPullsByUserToday(userID)
+	now := time.Now()
+	used64, reserved, err := ReadQuotaBucket(userID, MetricPulls, PeriodDay, now)
 	if err != nil {
 		return nil, err
 	}
+	used := int(used64 + reserved)
 	limit := u.DailyPullLimit
 	if limit < 0 {
 		limit = 0
 	}
 	remaining := limit - used
-	if remaining < 0 {
+	if limit == 0 {
+		remaining = 0
+	} else if remaining < 0 {
 		remaining = 0
 	}
-	// next local midnight
-	next := LocalDayStart().Add(24 * time.Hour)
+	_, next := PeriodBounds(PeriodDay, now)
 	return &UserQuota{
 		DailyLimit:    limit,
 		UsedToday:     used,
 		Remaining:     remaining,
-		ResetsAt:      next.Format(time.RFC3339),
+		ResetsAt:      next.UTC().Format(time.RFC3339),
 		ResetsAtHuman: next.Local().Format("2006-01-02 15:04"),
 	}, nil
 }
@@ -459,8 +506,9 @@ func RecordPullEvent(sessionID, eventType, reference string, bytes int64, status
 	}
 
 	isBlob := isBlobEvent(eventType)
-	// Any successful blob response counts as a layer for this pull cycle
-	countAsLayer := isBlob && statusCode >= 200 && statusCode < 400
+	// Only a blob that actually delivered bytes counts as a layer; a failed or
+	// empty transfer must not mark the cycle as counted.
+	countAsLayer := isBlob && statusCode >= 200 && statusCode < 400 && bytes > 0
 
 	if bytes > 0 || countAsLayer {
 		// Atomic: only first layer bumps daily pull count

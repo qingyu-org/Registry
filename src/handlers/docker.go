@@ -94,16 +94,35 @@ func InitDockerProxy() {
 // ProxyDockerRegistryGin 标准Docker Registry API v2代理
 func ProxyDockerRegistryGin(c *gin.Context) {
 	if denied := stripUserAccessToken(c); denied != "" {
-		// token invalid / IP whitelist → 401; public closed → 403
-		if strings.Contains(denied, "公共镜像") {
+		switch accessDeniedFromContext(c) {
+		case http.StatusForbidden:
 			denyDockerForbidden(c, denied)
-		} else if strings.Contains(denied, "白名单") {
-			denyDockerForbidden(c, denied)
-		} else {
-			denyDockerAuth(c, denied)
+		case http.StatusServiceUnavailable:
+			denyDockerUnavailable(c, denied)
+		default:
+			// public mirror disabled / personal IP whitelist → 403, bad token → 401
+			if strings.Contains(denied, "公共镜像") || strings.Contains(denied, "白名单") {
+				denyDockerForbidden(c, denied)
+			} else {
+				denyDockerAuth(c, denied)
+			}
 		}
 		return
 	}
+
+	// Per-user request rate limit and egress metering cover every v2 path,
+	// including cache hits, so a warm cache cannot bypass the quota.
+	userID := accessUserFromContext(c)
+	if userID > 0 {
+		if !allowUserRequest(c, userID) {
+			return
+		}
+		release := beginEgressMetering(c, userID)
+		defer release()
+	}
+	// Anonymous requests also acquire a shared cycle admission; settle it for
+	// every request, not only signed-in ones.
+	defer finalizePullAdmission(c)
 
 	path := c.Request.URL.Path
 
@@ -145,6 +164,10 @@ func handleRegistryRequest(c *gin.Context, path string) {
 		return
 	}
 
+	if !enforceUserAccess(c, "docker.io", imageName) {
+		return
+	}
+
 	if allowed, reason := utils.GlobalAccessController.CheckDockerAccess(imageName); !allowed {
 		fmt.Printf("Docker镜像 %s 访问被拒绝: %s\n", imageName, reason)
 		c.String(http.StatusForbidden, "镜像访问被限制")
@@ -155,9 +178,9 @@ func handleRegistryRequest(c *gin.Context, path string) {
 	if apiType == "blobs" || strings.HasPrefix(reference, "sha256:") {
 		tag = "digest"
 	}
-	if apiType == "manifests" || apiType == "blobs" {
-		if _, reason := trackDockerPull(c, imageName, "docker.io", tag, apiType, reference); reason != "" {
-			denyDockerTooMany(c, reason)
+	if (apiType == "manifests" || apiType == "blobs") && c.Request.Method != http.MethodHead {
+		if _, qerr := trackDockerPull(c, imageName, "docker.io", tag, apiType, reference); qerr != nil {
+			denyDockerQuota(c, qerr)
 			return
 		}
 	}
@@ -273,6 +296,12 @@ func handleManifestRequest(c *gin.Context, imageRef, reference string) {
 
 // handleBlobRequest 处理blob请求
 func handleBlobRequest(c *gin.Context, imageRef, digest string) {
+	releaseSlot, ok := acquireTransferSlot(c)
+	if !ok {
+		return
+	}
+	defer releaseSlot()
+
 	digestRef, err := name.NewDigest(fmt.Sprintf("%s@%s", imageRef, digest))
 	if err != nil {
 		fmt.Printf("解析digest引用失败: %v\n", err)
@@ -294,6 +323,17 @@ func handleBlobRequest(c *gin.Context, imageRef, digest string) {
 		return
 	}
 
+	// HEAD only reports metadata; it never opens or delivers the blob body and
+	// must not be billed as a pull.
+	if c.Request.Method == http.MethodHead {
+		c.Header("Content-Type", "application/octet-stream")
+		c.Header("Content-Length", fmt.Sprintf("%d", size))
+		c.Header("Docker-Content-Digest", digest)
+		c.Status(http.StatusOK)
+		recordPullBytes(c, "blob_head", digest, 0, http.StatusOK)
+		return
+	}
+
 	reader, err := layer.Compressed()
 	if err != nil {
 		fmt.Printf("获取layer内容失败: %v\n", err)
@@ -309,14 +349,17 @@ func handleBlobRequest(c *gin.Context, imageRef, digest string) {
 	cw := &countingWriter{ResponseWriter: c.Writer}
 	c.Writer = cw
 	c.Status(http.StatusOK)
+	status := http.StatusOK
 	if _, err := io.Copy(c.Writer, reader); err != nil {
 		fmt.Printf("复制layer内容失败: %v\n", err)
+		status = http.StatusInternalServerError
 	}
-	n := cw.n
-	if n == 0 {
-		n = size
+	if cw.n > 0 {
+		// Signed-in requests commit through the metering writer; anonymous ones
+		// have no meter, so mark the shared cycle as delivered here.
+		commitPullAdmissionFrom(c)
 	}
-	recordPullBytes(c, "blob", digest, n, http.StatusOK)
+	recordPullBytes(c, "blob", digest, cw.n, status)
 }
 
 // handleTagsRequest 处理tags列表请求
@@ -519,6 +562,9 @@ func handleMultiRegistryRequest(c *gin.Context, registryDomain, remainingPath st
 	}
 
 	fullImageName := registryDomain + "/" + imageName
+	if !enforceUserAccess(c, registryDomain, imageName) {
+		return
+	}
 	if allowed, reason := utils.GlobalAccessController.CheckDockerAccess(fullImageName); !allowed {
 		fmt.Printf("镜像 %s 访问被拒绝: %s\n", fullImageName, reason)
 		c.String(http.StatusForbidden, "镜像访问被限制")
@@ -529,9 +575,9 @@ func handleMultiRegistryRequest(c *gin.Context, registryDomain, remainingPath st
 	if apiType == "blobs" || strings.HasPrefix(reference, "sha256:") {
 		tag = "digest"
 	}
-	if apiType == "manifests" || apiType == "blobs" {
-		if _, reason := trackDockerPull(c, imageName, registryDomain, tag, apiType, reference); reason != "" {
-			denyDockerTooMany(c, reason)
+	if (apiType == "manifests" || apiType == "blobs") && c.Request.Method != http.MethodHead {
+		if _, qerr := trackDockerPull(c, imageName, registryDomain, tag, apiType, reference); qerr != nil {
+			denyDockerQuota(c, qerr)
 			return
 		}
 	}
@@ -623,6 +669,12 @@ func handleUpstreamManifestRequest(c *gin.Context, imageRef, reference string, m
 
 // handleUpstreamBlobRequest 处理上游Registry的blob请求
 func handleUpstreamBlobRequest(c *gin.Context, imageRef, digest string, mapping config.RegistryMapping) {
+	releaseSlot, ok := acquireTransferSlot(c)
+	if !ok {
+		return
+	}
+	defer releaseSlot()
+
 	digestRef, err := name.NewDigest(fmt.Sprintf("%s@%s", imageRef, digest))
 	if err != nil {
 		fmt.Printf("解析digest引用失败: %v\n", err)
@@ -645,6 +697,15 @@ func handleUpstreamBlobRequest(c *gin.Context, imageRef, digest string, mapping 
 		return
 	}
 
+	if c.Request.Method == http.MethodHead {
+		c.Header("Content-Type", "application/octet-stream")
+		c.Header("Content-Length", fmt.Sprintf("%d", size))
+		c.Header("Docker-Content-Digest", digest)
+		c.Status(http.StatusOK)
+		recordPullBytes(c, "blob_head", digest, 0, http.StatusOK)
+		return
+	}
+
 	reader, err := layer.Compressed()
 	if err != nil {
 		fmt.Printf("获取layer内容失败: %v\n", err)
@@ -660,14 +721,15 @@ func handleUpstreamBlobRequest(c *gin.Context, imageRef, digest string, mapping 
 	cw := &countingWriter{ResponseWriter: c.Writer}
 	c.Writer = cw
 	c.Status(http.StatusOK)
+	status := http.StatusOK
 	if _, err := io.Copy(c.Writer, reader); err != nil {
 		fmt.Printf("复制layer内容失败: %v\n", err)
+		status = http.StatusInternalServerError
 	}
-	n := cw.n
-	if n == 0 {
-		n = size
+	if cw.n > 0 {
+		commitPullAdmissionFrom(c)
 	}
-	recordPullBytes(c, "blob", digest, n, http.StatusOK)
+	recordPullBytes(c, "blob", digest, cw.n, status)
 }
 
 // handleUpstreamTagsRequest 处理上游Registry的tags请求

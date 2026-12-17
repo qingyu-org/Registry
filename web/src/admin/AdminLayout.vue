@@ -68,6 +68,7 @@ const userNav = [
   { to: '/admin/user/token', label: '访问令牌', icon: KeyRound },
   { to: '/admin/user/pulls', label: '我的拉取', icon: Package },
   { to: '/admin/user/ip', label: 'IP 白名单', icon: Network },
+  { to: '/admin/user/permissions', label: '我的权限', icon: Shield },
   { to: '/admin/change-password', label: '账户资料', icon: UserRound },
 ]
 

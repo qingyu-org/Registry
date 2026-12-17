@@ -7,11 +7,12 @@ import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
 import Badge from '@/components/ui/Badge.vue'
 import DataTable from '@/components/ui/DataTable.vue'
-import { adminApi, displayPullName, formatBytes, formatTime, pullSourceLabel, type DashboardStats, type UserQuota } from '../api'
+import { adminApi, displayPullName, formatBytes, formatTime, pullSourceLabel, type DashboardStats, type QuotaSnapshot, type UserQuota } from '../api'
 import { pageSlice } from '@/lib/table'
 
 const stats = ref<DashboardStats | null>(null)
 const quota = ref<UserQuota | null>(null)
+const snapshot = ref<QuotaSnapshot | null>(null)
 const error = ref('')
 const recentPage = ref(1)
 const recentPageSize = 6
@@ -19,11 +20,22 @@ let timer: number | undefined
 
 const recentTotal = computed(() => stats.value?.recent_pulls?.length || 0)
 
+function fmtLimit(n: number | undefined | null) {
+  if (n == null || n === 0) return '∞'
+  return String(n)
+}
+
+function fmtByteLimit(n: number | undefined | null) {
+  if (n == null || n === 0) return '不限'
+  return formatBytes(n)
+}
+
 async function load() {
   try {
     const res = await adminApi.userDashboard(14)
     stats.value = res.stats
     quota.value = res.quota
+    snapshot.value = res.snapshot || null
     error.value = ''
   } catch (e: any) {
     error.value = e?.message || '加载失败'
@@ -68,6 +80,53 @@ onUnmounted(() => {
           :style="{ width: `${Math.min(100, (quota.used_today / quota.daily_limit) * 100)}%` }"
         />
       </div>
+    </div>
+
+    <div v-if="snapshot" class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <Card>
+        <CardContent class="pt-5">
+          <div class="text-sm text-muted-foreground">今日 / 本月拉取</div>
+          <div class="mt-1 font-display text-2xl font-semibold tabular-nums">
+            {{ snapshot.pulls.day.used }} / {{ snapshot.pulls.month.used }}
+          </div>
+          <div class="mt-1 text-xs text-muted-foreground">
+            上限 {{ fmtLimit(snapshot.pulls.day.limit) }} / {{ fmtLimit(snapshot.pulls.month.limit) }}
+          </div>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardContent class="pt-5">
+          <div class="text-sm text-muted-foreground">今日 / 本月流量</div>
+          <div class="mt-1 font-display text-2xl font-semibold tabular-nums">
+            {{ formatBytes(snapshot.egress_bytes.day.used) }} / {{ formatBytes(snapshot.egress_bytes.month.used) }}
+          </div>
+          <div class="mt-1 text-xs text-muted-foreground">
+            上限 {{ fmtByteLimit(snapshot.egress_bytes.day.limit) }} / {{ fmtByteLimit(snapshot.egress_bytes.month.limit) }}
+          </div>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardContent class="pt-5">
+          <div class="text-sm text-muted-foreground">并发传输</div>
+          <div class="mt-1 font-display text-2xl font-semibold tabular-nums">
+            {{ snapshot.concurrency.active }} / {{ fmtLimit(snapshot.concurrency.limit) }}
+          </div>
+          <div class="mt-1 text-xs text-muted-foreground">
+            带宽上限 {{ snapshot.bandwidth.normal_bps > 0 ? formatBytes(snapshot.bandwidth.normal_bps) + '/s' : '不限' }}
+          </div>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardContent class="pt-5">
+          <div class="text-sm text-muted-foreground">账号状态</div>
+          <div class="mt-1 font-display text-2xl font-semibold">
+            {{ snapshot.account.status === 'enabled' ? '正常' : snapshot.account.status === 'disabled' ? '停用' : '已过期' }}
+          </div>
+          <div class="mt-1 text-xs text-muted-foreground">
+            到期：{{ snapshot.account.expires_at ? formatTime(snapshot.account.expires_at) : '永久' }} · 时区 {{ snapshot.timezone }}
+          </div>
+        </CardContent>
+      </Card>
     </div>
 
     <div v-if="stats" class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">

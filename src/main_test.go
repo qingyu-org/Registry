@@ -316,3 +316,32 @@ enableFrontend = false
 		t.Fatalf("/admin/login status = %d, want 404; body=%s", w.Code, w.Body.String())
 	}
 }
+
+// 访问日志不得保留可恢复的个人令牌：包括百分号编码的令牌路径段，以及
+// 首值为空的重复票据查询参数。
+func TestRedactRequestPathHidesEncodedTokenAndDuplicateTickets(t *testing.T) {
+	cases := []struct {
+		name, path, query, secret string
+	}{
+		{"bare token", "/Ab12Cd34", "", "Ab12Cd34"},
+		{"v2 token", "/v2/Ab12Cd34/manifests/latest", "", "Ab12Cd34"},
+		{"mirror token", "/Ab12Cd34/v2/library/nginx", "", "Ab12Cd34"},
+		{"percent-encoded token", "/v2/%41b12Cd34/", "", "Ab12Cd34"},
+		{"percent-encoded mirror", "/%41b12Cd34/v2/", "", "Ab12Cd34"},
+		{"percent-encoded bare", "/%41b12Cd34", "", "Ab12Cd34"},
+		{"duplicate token query", "/api/image/batch", "token=&token=ticket-marker", "ticket-marker"},
+		{"duplicate oauth token query", "/api/image/batch", "oauth_token=&oauth_token=ticket-marker", "ticket-marker"},
+	}
+	for _, c := range cases {
+		out := redactRequestPath(c.path, c.query)
+		if strings.Contains(out, c.secret) {
+			t.Errorf("%s: secret leaked: %s", c.name, out)
+		}
+	}
+	if got := redactRequestPath("/v2/Ab12Cd34/manifests/latest", ""); got != "/v2/{token}/manifests/latest" {
+		t.Fatalf("v2 path redaction = %q", got)
+	}
+	if got := redactRequestPath("/Ab12Cd34/v2/", ""); got != "/{token}/v2/" {
+		t.Fatalf("mirror path redaction = %q", got)
+	}
+}

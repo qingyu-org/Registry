@@ -17,10 +17,10 @@ const (
 	RoleAdmin = "admin"
 	RoleUser  = "user"
 
-	DefaultAdminUsername = "admin"
-	DefaultAdminPassword = "admin12346"
-	SessionTTL           = 12 * time.Hour
-	BcryptCost           = 12
+	DefaultAdminUsername  = "admin"
+	DefaultAdminPassword  = "admin12346"
+	SessionTTL            = 12 * time.Hour
+	BcryptCost            = 12
 	DefaultDailyPullLimit = 30
 )
 
@@ -32,14 +32,66 @@ var (
 )
 
 type User struct {
-	ID                 int64  `json:"id"`
-	Username           string `json:"username"`
-	Role               string `json:"role"`
-	MustChangePassword bool   `json:"must_change_password"`
-	DailyPullLimit     int    `json:"daily_pull_limit"`
-	CreatedAt          string `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
-	LastLoginAt        string `json:"last_login_at,omitempty"`
+	ID                     int64  `json:"id"`
+	Username               string `json:"username"`
+	Role                   string `json:"role"`
+	MustChangePassword     bool   `json:"must_change_password"`
+	DailyPullLimit         int    `json:"daily_pull_limit"`
+	Status                 string `json:"status"`
+	DisabledReason         string `json:"disabled_reason,omitempty"`
+	ExpiresAt              string `json:"expires_at,omitempty"`
+	MonthlyPullLimit       int    `json:"monthly_pull_limit"`
+	DailyEgressBytes       int64  `json:"daily_egress_bytes"`
+	MonthlyEgressBytes     int64  `json:"monthly_egress_bytes"`
+	MaxConcurrentTransfers int    `json:"max_concurrent_transfers"`
+	RequestRatePerSecond   int    `json:"request_rate_per_second"`
+	RequestBurst           int    `json:"request_burst"`
+	EgressBytesPerSecond   int64  `json:"egress_bytes_per_second"`
+	RegistryMode           string `json:"registry_mode"`
+	ImageMode              string `json:"image_mode"`
+	AdminIPMode            string `json:"admin_ip_mode"`
+	QuotaExempt            bool   `json:"quota_exempt"`
+	PolicyRevision         int    `json:"policy_revision"`
+	CreatedAt              string `json:"created_at"`
+	UpdatedAt              string `json:"updated_at"`
+	LastLoginAt            string `json:"last_login_at,omitempty"`
+}
+
+// Account status values. Only "enabled" accounts may use resources.
+const (
+	StatusEnabled  = "enabled"
+	StatusDisabled = "disabled"
+)
+
+// IsDisabled reports whether an administrator has suspended the account.
+func (u *User) IsDisabled() bool {
+	return u.Status == StatusDisabled
+}
+
+// IsExpired reports whether the account expiry has passed. An empty expiry means
+// the account never expires. Expiry is evaluated per request; no cleanup job is
+// required for it to take effect.
+func (u *User) IsExpired(now time.Time) bool {
+	if u.ExpiresAt == "" {
+		return false
+	}
+	exp, err := ParseTime(u.ExpiresAt)
+	if err != nil {
+		// An unparseable expiry is treated as expired rather than as "forever".
+		return true
+	}
+	return !now.Before(exp)
+}
+
+// AccountState returns "disabled", "expired" or "enabled" for the given time.
+func (u *User) AccountState(now time.Time) string {
+	if u.IsDisabled() {
+		return StatusDisabled
+	}
+	if u.IsExpired(now) {
+		return "expired"
+	}
+	return StatusEnabled
 }
 
 type Session struct {
@@ -67,9 +119,11 @@ func EnsureDefaultAdmin() error {
 	}
 	now := Now()
 	res, err := DB.Exec(
-		`INSERT INTO users (username, password_hash, role, must_change_password, daily_pull_limit, created_at, updated_at)
-		 VALUES (?, ?, ?, 1, ?, ?, ?)`,
-		DefaultAdminUsername, hash, RoleAdmin, DefaultDailyPullLimit, now, now,
+		`INSERT INTO users (username, password_hash, role, must_change_password, daily_pull_limit,
+			max_concurrent_transfers, request_rate_per_second, request_burst, created_at, updated_at)
+		 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+		DefaultAdminUsername, hash, RoleAdmin, DefaultDailyPullLimit,
+		NewUserMaxConcurrentTransfers, NewUserRequestRatePerSecond, NewUserRequestBurst, now, now,
 	)
 	if err != nil {
 		return err
@@ -127,9 +181,11 @@ func CreateUser(username, password, role string) (*User, error) {
 	}
 	now := Now()
 	res, err := DB.Exec(
-		`INSERT INTO users (username, password_hash, role, must_change_password, daily_pull_limit, created_at, updated_at)
-		 VALUES (?, ?, ?, 0, ?, ?, ?)`,
-		username, hash, role, DefaultDailyPullLimit, now, now,
+		`INSERT INTO users (username, password_hash, role, must_change_password, daily_pull_limit,
+			max_concurrent_transfers, request_rate_per_second, request_burst, created_at, updated_at)
+		 VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+		username, hash, role, DefaultDailyPullLimit,
+		NewUserMaxConcurrentTransfers, NewUserRequestRatePerSecond, NewUserRequestBurst, now, now,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -142,25 +198,58 @@ func CreateUser(username, password, role string) (*User, error) {
 	return GetUserByID(id)
 }
 
+// userColumns lists every users column scanned by scanUser, in order. The hash
+// column is inserted by the two variants below so both stay in sync.
+const userColumnsTail = `role, must_change_password, daily_pull_limit,
+		COALESCE(status,'enabled'), COALESCE(disabled_reason,''), expires_at,
+		COALESCE(monthly_pull_limit,0), COALESCE(daily_egress_bytes,0), COALESCE(monthly_egress_bytes,0),
+		COALESCE(max_concurrent_transfers,0), COALESCE(request_rate_per_second,0), COALESCE(request_burst,0),
+		COALESCE(egress_bytes_per_second,0), COALESCE(registry_mode,'all_enabled'), COALESCE(image_mode,'any'),
+		COALESCE(admin_ip_mode,'any'), COALESCE(quota_exempt,0), COALESCE(policy_revision,1),
+		created_at, updated_at, last_login_at`
+
 func scanUser(row interface {
 	Scan(dest ...any) error
 }, withHash bool) (*User, string, error) {
 	u := &User{}
-	var lastLogin sql.NullString
+	var lastLogin, expiresAt sql.NullString
 	var mustChange int
 	var hash string
+	var dailyLimit sql.NullInt64
+	var quotaExempt int
 	var err error
+
+	// daily_pull_limit is read as nullable on purpose: 0 means "unlimited" and
+	// must survive a round trip. Only NULL (or a negative legacy value) falls
+	// back to the default.
 	if withHash {
-		err = row.Scan(&u.ID, &u.Username, &hash, &u.Role, &mustChange, &u.DailyPullLimit, &u.CreatedAt, &u.UpdatedAt, &lastLogin)
+		err = row.Scan(&u.ID, &u.Username, &hash, &u.Role, &mustChange, &dailyLimit,
+			&u.Status, &u.DisabledReason, &expiresAt,
+			&u.MonthlyPullLimit, &u.DailyEgressBytes, &u.MonthlyEgressBytes,
+			&u.MaxConcurrentTransfers, &u.RequestRatePerSecond, &u.RequestBurst,
+			&u.EgressBytesPerSecond, &u.RegistryMode, &u.ImageMode,
+			&u.AdminIPMode, &quotaExempt, &u.PolicyRevision,
+			&u.CreatedAt, &u.UpdatedAt, &lastLogin)
 	} else {
-		err = row.Scan(&u.ID, &u.Username, &u.Role, &mustChange, &u.DailyPullLimit, &u.CreatedAt, &u.UpdatedAt, &lastLogin)
+		err = row.Scan(&u.ID, &u.Username, &u.Role, &mustChange, &dailyLimit,
+			&u.Status, &u.DisabledReason, &expiresAt,
+			&u.MonthlyPullLimit, &u.DailyEgressBytes, &u.MonthlyEgressBytes,
+			&u.MaxConcurrentTransfers, &u.RequestRatePerSecond, &u.RequestBurst,
+			&u.EgressBytesPerSecond, &u.RegistryMode, &u.ImageMode,
+			&u.AdminIPMode, &quotaExempt, &u.PolicyRevision,
+			&u.CreatedAt, &u.UpdatedAt, &lastLogin)
 	}
 	if err != nil {
 		return nil, "", err
 	}
 	u.MustChangePassword = mustChange == 1
-	if u.DailyPullLimit <= 0 {
-		u.DailyPullLimit = DefaultDailyPullLimit
+	u.DailyPullLimit = normalizePullLimit(dailyLimit)
+	u.QuotaExempt = quotaExempt == 1
+	if u.Status == "" {
+		u.Status = StatusEnabled
+	}
+	if expiresAt.Valid {
+		u.ExpiresAt = expiresAt.String
 	}
 	if lastLogin.Valid {
 		u.LastLoginAt = lastLogin.String
@@ -168,10 +257,19 @@ func scanUser(row interface {
 	return u, hash, nil
 }
 
+// normalizePullLimit resolves the nullable daily_pull_limit column. 0 is a
+// meaningful value (unlimited) and is preserved; NULL and negative legacy
+// values fall back to the default.
+func normalizePullLimit(v sql.NullInt64) int {
+	if !v.Valid || v.Int64 < 0 {
+		return DefaultDailyPullLimit
+	}
+	return int(v.Int64)
+}
+
 func GetUserByID(id int64) (*User, error) {
 	row := DB.QueryRow(
-		`SELECT id, username, role, must_change_password, COALESCE(daily_pull_limit, 30), created_at, updated_at, last_login_at
-		 FROM users WHERE id = ?`, id,
+		`SELECT id, username, `+userColumnsTail+` FROM users WHERE id = ?`, id,
 	)
 	u, _, err := scanUser(row, false)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -185,8 +283,7 @@ func GetUserByID(id int64) (*User, error) {
 
 func GetUserByUsername(username string) (*User, string, error) {
 	row := DB.QueryRow(
-		`SELECT id, username, password_hash, role, must_change_password, COALESCE(daily_pull_limit, 30), created_at, updated_at, last_login_at
-		 FROM users WHERE username = ? COLLATE NOCASE`, username,
+		`SELECT id, username, password_hash, `+userColumnsTail+` FROM users WHERE username = ? COLLATE NOCASE`, username,
 	)
 	u, hash, err := scanUser(row, true)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -200,8 +297,7 @@ func GetUserByUsername(username string) (*User, string, error) {
 
 func ListUsers() ([]User, error) {
 	rows, err := DB.Query(
-		`SELECT id, username, role, must_change_password, COALESCE(daily_pull_limit, 30), created_at, updated_at, last_login_at
-		 FROM users ORDER BY id ASC`,
+		`SELECT id, username, ` + userColumnsTail + ` FROM users ORDER BY id ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -226,7 +322,10 @@ func UpdateDailyPullLimit(userID int64, limit int) error {
 	if limit > 100000 {
 		return fmt.Errorf("每日拉取上限过大")
 	}
-	_, err := DB.Exec(`UPDATE users SET daily_pull_limit = ?, updated_at = ? WHERE id = ?`, limit, Now(), userID)
+	_, err := DB.Exec(
+		`UPDATE users SET daily_pull_limit = ?, policy_revision = policy_revision + 1, updated_at = ? WHERE id = ?`,
+		limit, Now(), userID,
+	)
 	return err
 }
 
@@ -289,24 +388,42 @@ func UpdateUserRole(userID int64, role string) error {
 }
 
 func DeleteUser(userID int64) error {
-	var role string
-	if err := DB.QueryRow(`SELECT role FROM users WHERE id = ?`, userID).Scan(&role); err != nil {
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var role, status string
+	var expires sql.NullString
+	if err := tx.QueryRow(
+		`SELECT role, COALESCE(status,'enabled'), expires_at FROM users WHERE id = ?`, userID,
+	).Scan(&role, &status, &expires); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUserNotFound
 		}
 		return err
 	}
-	if role == RoleAdmin {
-		var adminCount int
-		if err := DB.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ?`, RoleAdmin).Scan(&adminCount); err != nil {
-			return err
+	if role == RoleAdmin && status != StatusDisabled {
+		active := expires.String == ""
+		if !active {
+			if exp, perr := ParseTime(expires.String); perr == nil && time.Now().Before(exp) {
+				active = true
+			}
 		}
-		if adminCount <= 1 {
-			return fmt.Errorf("cannot delete the last admin")
+		if active {
+			others, err := CountActiveAdminsTx(tx, userID)
+			if err != nil {
+				return err
+			}
+			if others == 0 {
+				return ErrLastAdmin
+			}
 		}
 	}
-	_, err := DB.Exec(`DELETE FROM users WHERE id = ?`, userID)
-	return err
+	if _, err := tx.Exec(`DELETE FROM users WHERE id = ?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func TouchLastLogin(userID int64) error {

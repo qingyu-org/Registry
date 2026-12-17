@@ -87,6 +87,29 @@ func AuthRequired() gin.HandlerFunc {
 				return
 			}
 		}
+		// Suspended accounts lose console access immediately.
+		if user.IsDisabled() {
+			if c.Request.URL.Path != "/api/admin/logout" {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "账号已被停用",
+					"code":  "ACCOUNT_DISABLED",
+				})
+				return
+			}
+		}
+		// Expired accounts keep a read-only view of their own status and quota.
+		if user.IsExpired(time.Now()) && c.Request.URL.Path != "/api/admin/logout" {
+			readOnly := c.Request.Method == http.MethodGet &&
+				(strings.HasPrefix(c.Request.URL.Path, "/api/admin/user/") || c.Request.URL.Path == "/api/admin/me")
+			isLogoutOrPassword := c.Request.URL.Path == "/api/admin/change-password"
+			if !readOnly && !isLogoutOrPassword {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "账号已过期",
+					"code":  "ACCOUNT_EXPIRED",
+				})
+				return
+			}
+		}
 		c.Set(ctxUserKey, user)
 		c.Set(ctxSessionID, sess.ID)
 		c.Next()
@@ -178,6 +201,11 @@ func AuthLogin(c *gin.Context) {
 		// constant-ish delay against timing / brute force
 		time.Sleep(300 * time.Millisecond)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误", "code": "INVALID_CREDENTIALS"})
+		return
+	}
+	if user.IsDisabled() {
+		_ = db.RecordLoginAttempt(ip, req.Username, false)
+		c.JSON(http.StatusForbidden, gin.H{"error": "账号已被停用", "code": "ACCOUNT_DISABLED"})
 		return
 	}
 

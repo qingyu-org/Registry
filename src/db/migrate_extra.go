@@ -141,6 +141,9 @@ CREATE INDEX IF NOT EXISTS idx_email_codes_email ON email_codes(email, purpose);
 	if err := detachPullSessionsFromTokens(); err != nil {
 		return fmt.Errorf("migrate pull session ownership: %w", err)
 	}
+	if err := migrateQuota(); err != nil {
+		return fmt.Errorf("migrate quota: %w", err)
+	}
 	_ = ensureEmailCodesTable()
 	// indexes that depend on new columns
 	if _, err := DB.Exec(`

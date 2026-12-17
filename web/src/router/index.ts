@@ -16,6 +16,7 @@ import UserDashboardPage from '@/admin/pages/UserDashboardPage.vue'
 import UserTokenPage from '@/admin/pages/UserTokenPage.vue'
 import UserPullsPage from '@/admin/pages/UserPullsPage.vue'
 import UserIPPage from '@/admin/pages/UserIPPage.vue'
+import UserPermissionsPage from '@/admin/pages/UserPermissionsPage.vue'
 import type { User } from '@/admin/api'
 import { useAuth } from '@/admin/auth'
 
@@ -110,6 +111,11 @@ const router = createRouter({
           path: 'user/ip',
           component: UserIPPage,
           meta: { title: 'IP 白名单', requiresAuth: true },
+        },
+        {
+          path: 'user/permissions',
+          component: UserPermissionsPage,
+          meta: { title: '我的权限', requiresAuth: true },
         },
         {
           path: 'change-password',

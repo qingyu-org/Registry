@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"hubproxy/db"
@@ -18,10 +19,23 @@ func UserDashboard(c *gin.Context) {
 		return
 	}
 	quota, _ := db.GetUserQuota(u.ID)
+	snap, _ := db.GetQuotaSnapshot(u.ID)
 	c.JSON(http.StatusOK, gin.H{
-		"stats": stats,
-		"quota": quota,
+		"stats":    stats,
+		"quota":    quota,
+		"snapshot": snap,
 	})
+}
+
+// userQuotaResponse keeps the v1 quota fields for existing clients and adds the
+// full v2 snapshot alongside them.
+type userQuotaResponse struct {
+	*db.QuotaSnapshot
+	DailyLimit    int    `json:"daily_limit"`
+	UsedToday     int    `json:"used_today"`
+	Remaining     int    `json:"remaining"`
+	ResetsAt      string `json:"resets_at"`
+	ResetsAtHuman string `json:"resets_at_human"`
 }
 
 func UserQuota(c *gin.Context) {
@@ -31,7 +45,64 @@ func UserQuota(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error(), "code": "INTERNAL_ERROR"})
 		return
 	}
-	c.JSON(http.StatusOK, quota)
+	snap, err := db.GetQuotaSnapshot(u.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error(), "code": "INTERNAL_ERROR"})
+		return
+	}
+	c.JSON(http.StatusOK, userQuotaResponse{
+		QuotaSnapshot: snap,
+		DailyLimit:    quota.DailyLimit,
+		UsedToday:     quota.UsedToday,
+		Remaining:     quota.Remaining,
+		ResetsAt:      quota.ResetsAt,
+		ResetsAtHuman: quota.ResetsAtHuman,
+	})
+}
+
+// UserPermissions returns the caller's effective permission configuration plus
+// the IP the server sees, so the console can explain what is allowed.
+func UserPermissions(c *gin.Context) {
+	u := currentUser(c)
+	policy, err := db.GetUserPolicy(u.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error(), "code": "INTERNAL_ERROR"})
+		return
+	}
+	tok, _ := db.EnsureUserAccessToken(u.ID)
+	expiresAt := ""
+	if tok != nil {
+		expiresAt = tok.ExpiresAt
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"policy":           policy,
+		"current_ip":       c.ClientIP(),
+		"account":          gin.H{"status": u.AccountState(time.Now()), "expires_at": u.ExpiresAt},
+		"token_expires_at": expiresAt,
+	})
+}
+
+// UserAccessCheck diagnoses the caller's own access to one image.
+func UserAccessCheck(c *gin.Context) {
+	u := currentUser(c)
+	var req struct {
+		Registry string `json:"registry"`
+		Image    string `json:"image"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "参数无效", "code": "BAD_REQUEST"})
+		return
+	}
+	registryDomain, repository := splitImageTarget(req.Registry, req.Image)
+	dec := db.EvaluateResourceAccess(u, c.ClientIP(), registryDomain, repository, time.Now())
+	c.JSON(http.StatusOK, gin.H{
+		"allowed":    dec.Allowed,
+		"reason":     dec.Reason,
+		"detail":     dec.Detail,
+		"registry":   db.NormalizeRegistryDomain(registryDomain),
+		"repository": db.NormalizeRepository(registryDomain, repository),
+		"ip":         c.ClientIP(),
+	})
 }
 
 func UserListPulls(c *gin.Context) {

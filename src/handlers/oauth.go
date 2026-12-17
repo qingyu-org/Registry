@@ -303,6 +303,10 @@ func OAuthCallback(c *gin.Context) {
 		created = true
 	}
 
+	if user.IsDisabled() {
+		redirectOAuthError(c, "账号已被停用")
+		return
+	}
 	sessionToken, _, err := db.CreateSession(user.ID, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		redirectOAuthError(c, "创建会话失败")

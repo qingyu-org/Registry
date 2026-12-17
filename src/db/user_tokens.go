@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"time"
 )
 
 const AccessTokenLen = 8
@@ -22,6 +23,7 @@ type UserAccessToken struct {
 	Status    string `json:"status"`
 	CreatedAt string `json:"created_at"`
 	RevokedAt string `json:"revoked_at,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
 func generateAccessToken() (string, error) {
@@ -126,23 +128,51 @@ func ResetUserAccessToken(userID int64) (*UserAccessToken, error) {
 	return CreateUserAccessToken(userID)
 }
 
+// ErrTokenExpired is returned by GetActiveToken when the token exists but its
+// expiry has passed. Callers can distinguish it from an unknown/revoked token.
+var ErrTokenExpired = errors.New("access token expired")
+
 func GetActiveToken(token string) (*UserAccessToken, error) {
 	if !isTokenFormat(token) {
 		return nil, sql.ErrNoRows
 	}
 	var t UserAccessToken
-	var revoked sql.NullString
+	var revoked, expires sql.NullString
 	err := DB.QueryRow(
-		`SELECT token, user_id, status, created_at, revoked_at FROM user_access_tokens
+		`SELECT token, user_id, status, created_at, revoked_at, expires_at FROM user_access_tokens
 		 WHERE token = ? AND status = 'active'`, token,
-	).Scan(&t.Token, &t.UserID, &t.Status, &t.CreatedAt, &revoked)
+	).Scan(&t.Token, &t.UserID, &t.Status, &t.CreatedAt, &revoked, &expires)
 	if err != nil {
 		return nil, err
 	}
 	if revoked.Valid {
 		t.RevokedAt = revoked.String
 	}
+	if expires.Valid && expires.String != "" {
+		t.ExpiresAt = expires.String
+		if exp, perr := ParseTime(expires.String); perr == nil && !time.Now().UTC().Before(exp) {
+			return nil, ErrTokenExpired
+		}
+	}
 	return &t, nil
+}
+
+// SetUserTokenExpiry sets (or clears, with an empty string) the expiry of the
+// user's active access token.
+func SetUserTokenExpiry(userID int64, expiresAt string) error {
+	if expiresAt != "" {
+		if _, err := ParseTime(expiresAt); err != nil {
+			return fmt.Errorf("expires_at 需为 RFC3339 时间")
+		}
+	}
+	var val any
+	if expiresAt != "" {
+		val = expiresAt
+	}
+	_, err := DB.Exec(
+		`UPDATE user_access_tokens SET expires_at = ? WHERE user_id = ? AND status = 'active'`, val, userID,
+	)
+	return err
 }
 
 func ListUserIPWhitelist(userID int64) ([]string, error) {
